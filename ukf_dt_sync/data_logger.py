@@ -80,11 +80,13 @@ class DataLogger(Node):
 
         # Timer to sample the state of all topics at 10Hz
         self.timer = self.create_timer(0.1, self.log_sample)
-
-        self.start_time = time.time()
-        self.duration = 60.0
+        
+        self.declare_parameter('duration_s', 118.0)
+        self.duration = float(self.get_parameter('duration_s').value)
+        self.start_time = None
         self.done = False
-        self.get_logger().info(f'Logger started — {self.delay_ms}ms scenario, 60s trial')
+        self.get_logger().info(f'Logger started — {self.delay_ms}ms scenario, {self.duration:.1f}s sim trial')
+
 
     def _match(self, msg):
         """
