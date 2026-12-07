@@ -168,9 +168,12 @@ class UKFPredictorNode(Node):
         self.ukf.x = np.zeros(self.dim_x)
         self.ukf.P = np.eye(self.dim_x) * 0.01
 
+        # FIX: Pull Joints from default_config
         self._initialized = False
-        self._joint_names = [f'joint_{i + 1}' for i in range(self.n_j)]
-        self.ukf_time = 0.0 
+        if not self.has_parameter('joint_names'):
+            self.declare_parameter('joint_names', [f'joint_{i + 1}' for i in range(self.n_j)])
+        self._joint_names = list(self.get_parameter('joint_names').value)
+        self.ukf_time = 0.0
         
         # State variable to hold the latest commanded velocities (u)
         self.latest_u = np.zeros(self.n_j)
@@ -269,16 +272,23 @@ class UKFPredictorNode(Node):
         if len(msg.position) < self.n_j:
             self.get_logger().warn(f'Got {len(msg.position)} positions, expected {self.n_j}, skipping', throttle_duration_sec=2.0)
             return
+
+        # FIX: Match joint names to ensure correct ordering of positions, even if the message order changes.
+        name_to_pos = dict(zip(msg.name, msg.position))
+        if not all(n in name_to_pos for n in self._joint_names):
+            self.get_logger().warn('Missing expected UR5 joints in measurement, skipping', throttle_duration_sec=2.0)
+            return
         t_meas = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        z = np.array(msg.position[:self.n_j])
+        z = np.array([name_to_pos[n] for n in self._joint_names], dtype=float)
 
         if not self._initialized:
             self.ukf.x[:self.n_j] = z
             self.ukf.x[self.n_j:] = self.latest_u
             self.ukf_time = t_meas
-            self._joint_names = list(msg.name[:self.n_j])
             self._initialized = True
             return
+
+        
 
         dt_ukf = t_meas - self.ukf_time
         if dt_ukf <= 0.0:
