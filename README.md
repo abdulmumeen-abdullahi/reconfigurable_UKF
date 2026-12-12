@@ -2,7 +2,7 @@
 
 [![ROS 2](https://img.shields.io/badge/ROS_2-Compatible-22314E?logo=ros)](https://docs.ros.org/)
 [![Python 3](https://img.shields.io/badge/Python-3.x-3776AB?logo=python)](https://www.python.org/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-All_Rights_Reserved-red.svg)](LICENSE)
 
 > **⚠️ Academic Embargo Notice**
 > The core mathematical formulations, adaptive covariance mechanisms, and quantitative benchmark results associated with this architecture are currently under peer review. Full algorithmic details and evaluation metrics will be updated upon publication.

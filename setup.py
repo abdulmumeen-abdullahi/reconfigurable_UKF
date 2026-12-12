@@ -24,7 +24,7 @@ setup(
     maintainer='microsmart',
     maintainer_email='olalekanabdulmumeen3@gmail.com',
     description='UKF-based joint state predictor for latency and noise handling',
-    license='TODO: License declaration',
+    license='All Rights Reserved',
     extras_require={
         'test': [
             'pytest',

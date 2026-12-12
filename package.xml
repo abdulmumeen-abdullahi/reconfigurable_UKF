@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>UKF-based joint state predictor for latency and noise handling</description>
   <maintainer email="olalekanabdulmumeen3@gmail.com">microsmart</maintainer>
-  <license>TODO: License declaration</license>
+  <license>All Rights Reserved</license>
 
 
   <exec_depend>rviz2</exec_depend>
