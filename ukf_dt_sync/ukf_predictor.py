@@ -1,23 +1,22 @@
 """
-ROS 2 estimation node implementing a reconfigurable Unscented Kalman Filter (UKF)
-to estimate real-time joint positions and velocities for an N-DOF manipulator under
-observation latency.
+This node implements an Unscented Kalman Filter (UKF) to estimate the joint states 
+(position and velocity) of a robotic arm, specifically handling delayed measurements 
+by synchronizing with historical control commands. 
 
-It fuses delayed joint position measurements with buffered controller reference
-velocities using a velocity-ramp control-aware process model and velocity-scaled
-process noise (Q). When a delayed measurement arrives, the filter piecewise-integrates
-across historical command segments, executes the UKF measurement update, and publishes
-Normalized Innovation Squared (NIS) consistency metrics. A 100 Hz timer forward-predicts
-the updated state to the current ROS clock time (/clock) for downstream consumers.
+It uses a control-aware process model with a velocity ramp to accurately simulate 
+real-world acceleration and deceleration. When a delayed measurement arrives, the 
+filter piecewise-integrates the past trajectory using the exact sequence of 
+historical commands, applies the measurement update, and calculates filter 
+consistency (NIS). A high-frequency timer then predicts this estimate to the 
+current wall-time for downstream controllers.
 
 - Subscribes to:
-  - /delayed_joint_states (sensor_msgs/JointState): Delayed, noisy joint position measurements.
-  - <controller_state_topic> (control_msgs/JointTrajectoryControllerState): Commanded reference velocities.
+  - `/delayed_joint_states` (sensor_msgs/JointState): The delayed, noisy measurements.
+  - `/xarm7_controller/controller_state` (control_msgs/JointTrajectoryControllerState): To read the commanded reference velocities.
 - Publishes to:
-  - /predicted_joint_states (sensor_msgs/JointState): Latency-compensated position and velocity estimates.
-  - /ukf_nis (std_msgs/Float64MultiArray): Total and per-joint Normalized Innovation Squared metrics.
+  - `/predicted_joint_states` (sensor_msgs/JointState): The real-time, zero-delay state estimate.
+  - `/ukf_nis` (std_msgs/Float64MultiArray): The Normalized Innovation Squared for filter tuning validation.
 """
-
 
 # Import necessary libraries
 import numpy as np
@@ -93,10 +92,11 @@ class UKFPredictorNode(Node):
         super().__init__('ukf_predictor_node')
         self.set_parameters([rclpy.parameter.Parameter('use_sim_time', rclpy.Parameter.Type.BOOL, True)])
 
+        # self.declare_parameter('num_joints', 7)
         self.declare_parameter('dof', Parameter.Type.INTEGER)
         self.declare_parameter('predict_rate_hz', 100.0)
 
-        # Adjusted Alpha, Beta, and expanded Kappa.
+        # Adjusted Alpha, Beta, and expanded Kappa for a 14-dimensional state spread.
         # to prevent negative weights from blowing the covariance to infinity.
         self.declare_parameter('ukf.alpha', 1e-3)  
         self.declare_parameter('ukf.beta', 2.0)
@@ -168,12 +168,14 @@ class UKFPredictorNode(Node):
         self.ukf.x = np.zeros(self.dim_x)
         self.ukf.P = np.eye(self.dim_x) * 0.01
 
+
         # FIX: Pull Joints from default_config
         self._initialized = False
         if not self.has_parameter('joint_names'):
             self.declare_parameter('joint_names', [f'joint_{i + 1}' for i in range(self.n_j)])
         self._joint_names = list(self.get_parameter('joint_names').value)
         self.ukf_time = 0.0
+
         
         # State variable to hold the latest commanded velocities (u)
         self.latest_u = np.zeros(self.n_j)
@@ -194,6 +196,10 @@ class UKFPredictorNode(Node):
         
         self.pred_pub = self.create_publisher(JointState, pred_topic, qos)
         self.nis_pub = self.create_publisher(Float64MultiArray, '/ukf_nis', qos)
+
+        ### ADD: to publish current covariance propagation
+        self.cov_pub = self.create_publisher(Float64MultiArray, '/ukf_cov', qos)
+
         self.timer = self.create_timer(self.dt, self._timer_cb)
 
         self.get_logger().info(f'Standard UKF started: rate={rate} Hz')
@@ -273,6 +279,7 @@ class UKFPredictorNode(Node):
             self.get_logger().warn(f'Got {len(msg.position)} positions, expected {self.n_j}, skipping', throttle_duration_sec=2.0)
             return
 
+
         # FIX: Match joint names to ensure correct ordering of positions, even if the message order changes.
         name_to_pos = dict(zip(msg.name, msg.position))
         if not all(n in name_to_pos for n in self._joint_names):
@@ -288,7 +295,6 @@ class UKFPredictorNode(Node):
             self._initialized = True
             return
 
-        
 
         dt_ukf = t_meas - self.ukf_time
         if dt_ukf <= 0.0:
@@ -299,7 +305,7 @@ class UKFPredictorNode(Node):
             return
 
         # enable dynamic process noise (Q) & piecewise integration.
-        # Iterates through historical command segments. For each segment, recalculates Q 
+        # Iterates through historical command segments. For each segment, it recalculates Q 
         # based on the exact segment duration (seg_dt) and predicts the state forward.
         q_var = self.q_std ** 2
         for seg_start, seg_end, u_seg in self._u_segments(self.ukf_time, t_meas):
@@ -314,7 +320,7 @@ class UKFPredictorNode(Node):
             # Scale the standard deviation based on speed
             dynamic_q_std = self.base_q_std + (self.v_scale * velocity_magnitude)
             dynamic_q_std = min(dynamic_q_std, 0.5) # PREVENTS MATH EXPLOSIONS
-            # Square dynamic_q_std to get the variance for the Q matrix
+            # Square it to get the variance for the Q matrix
             q_var = dynamic_q_std ** 2
 
             # Populate the kinematically coupled Q matrix
@@ -341,7 +347,7 @@ class UKFPredictorNode(Node):
         nis_total = float(self.ukf.y @ np.linalg.solve(self.ukf.S, self.ukf.y))
         nis_per_joint = (self.ukf.y ** 2) / np.diag(self.ukf.S)
         nis_msg = Float64MultiArray()
-        nis_msg.data = [nis_total] + nis_per_joint.tolist() 
+        nis_msg.data = [nis_total] + nis_per_joint.tolist()  # index 0 = total, 1..7 = joint1..7
         self.nis_pub.publish(nis_msg)
 
 
@@ -359,11 +365,13 @@ class UKFPredictorNode(Node):
         if dt_extrapolate < 0.0 or dt_extrapolate > max_extrapolate:
             dt_extrapolate = 0.0
 
+
         x_now = np.copy(self.ukf.x)
+        P_now = np.copy(self.ukf.P)
 
         if dt_extrapolate > 0:
-            # Real-time Prediction. Safely projects the internal UKF state, which is currently 
-            # at the past at `ukf_time`, forward to the current wall-time using the velocity 
+            # Real-time Prediction. Safely projects the internal UKF state, which is currently
+            # at the past at `ukf_time`, forward to the current wall-time using the velocity
             # ramp model, providing a zero-delay estimate for downstream controllers
             avg_v, v_next = _velocity_ramp(
                 x_now[self.n_j:], self.latest_u, dt_extrapolate, self.vel_tau
@@ -371,7 +379,32 @@ class UKFPredictorNode(Node):
             x_now[:self.n_j] += avg_v * dt_extrapolate
             x_now[self.n_j:] = v_next
 
+
+            # Update: Propagate covariance forward over dt_extrapolate (damped velocity ramp, linear position growth)
+            F_ext = np.eye(self.dim_x)
+            tau = self.vel_tau if self.vel_tau > 0.0 else 0.05
+            alpha = np.exp(-dt_extrapolate / tau)
+            F_ext[:self.n_j, self.n_j:] = np.eye(self.n_j) * (tau * (1.0 - alpha))
+            F_ext[self.n_j:, self.n_j:] = np.eye(self.n_j) * alpha
+
+            vel_mag = np.linalg.norm(self.latest_u)
+            dyn_q_std = min(self.base_q_std + self.v_scale * vel_mag, 0.5)
+            q_var = dyn_q_std ** 2
+            Q_ext = np.zeros((self.dim_x, self.dim_x))
+            q_pos = (tau ** 2) * q_var * dt_extrapolate
+            q_vel = 0.5 * tau * q_var * (1.0 - alpha ** 2)
+            for i in range(self.n_j):
+                Q_ext[i, i] = q_pos
+                Q_ext[self.n_j + i, self.n_j + i] = q_vel
+
+            P_now = F_ext @ P_now @ F_ext.T + Q_ext
+
         self._publish(x_now)
+
+        cov_msg = Float64MultiArray()
+        cov_msg.data = P_now[:self.n_j, :self.n_j].flatten().tolist()
+        self.cov_pub.publish(cov_msg)
+
 
 
 
