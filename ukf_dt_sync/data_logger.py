@@ -1,14 +1,13 @@
 
 """
-ROS 2 benchmarking node to evaluate the performance of an Unscented Kalman Filter (UKF).
-It subscribes to ground-truth (/joint_states), delayed (/delayed_joint_states), and
-UKF-predicted (/predicted_joint_states) joint states alongside NIS diagnostics (/ukf_nis),
-sampling at 10 Hz over a fixed 60-second trial window.
+ROS 2 node to evaluate the performance of an Unscented Kalman Filter (UKF).
+It subscribes to ground truth, delayed, and UKF-predicted joint states,
+recording the squared errors over a trial duration (60 seconds).
 
-At the end of the trial, it computes per-joint Root Mean Square Error (RMSE), percentage
-improvement, overall Mean Absolute Error (MAE), and 95% chi-square NIS consistency metrics.
-Summary metrics are appended to CSV files while time-series trajectories are exported to
-per-delay CSV logs, after which the node triggers rclpy.shutdown().
+At the end of the trial, it calculates the Root Mean Square Error (RMSE) and
+Mean Absolute Error (MAE) for both the UKF and the baseline (delayed) signals.
+It tracks the Normalized Innovation Squared (NIS) to evaluate
+the statistical consistency of the filter. All results are appended to CSV files.
 """
 
 import rclpy
@@ -42,6 +41,18 @@ class DataLogger(Node):
         # Declare and read the parameter for results default path
         self.declare_parameter('results_output_dir', '~/Projects/xarm7_UKF_experiment/src/experiment_results')
         raw_dir = self.get_parameter('results_output_dir').get_parameter_value().string_value
+
+        # Declare and read run parameter to make it compatible with the EKF.
+        self.declare_parameter('profile', 'constant')
+        self.profile = str(self.get_parameter('profile').value)
+
+        self.declare_parameter('scenario', '')
+        raw_scenario = str(self.get_parameter('scenario').value)
+        self.scenario = raw_scenario if raw_scenario else f'{self.profile}_{self.delay_ms}ms'
+
+        self.declare_parameter('seed', 0)
+        self.seed = int(self.get_parameter('seed').value)
+        # =============================
         
         # Expand the '~' to the full absolute path
         self.output_dir = os.path.expanduser(raw_dir)
@@ -80,13 +91,15 @@ class DataLogger(Node):
 
         # Timer to sample the state of all topics at 10Hz
         self.timer = self.create_timer(0.1, self.log_sample)
+
+        # self.start_time = time.time()
+        # self.duration = 60.0
         
         self.declare_parameter('duration_s', 118.0)
         self.duration = float(self.get_parameter('duration_s').value)
         self.start_time = None
         self.done = False
         self.get_logger().info(f'Logger started — {self.delay_ms}ms scenario, {self.duration:.1f}s sim trial')
-
 
     def _match(self, msg):
         """
@@ -122,7 +135,12 @@ class DataLogger(Node):
         """
         if self.done:
             return
-        elapsed = time.time() - self.start_time
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if now <= 0.0:
+            return
+        if self.start_time is None:
+            self.start_time = now
+        elapsed = now - self.start_time
         if elapsed >= self.duration:
             self.save_results()
             self.done = True
@@ -167,21 +185,31 @@ class DataLogger(Node):
         # Check if file exists
         file_exists = os.path.isfile(filepath)
 
+
         with open(filepath, 'a', newline='') as f:
             writer = csv.writer(f)
             if not file_exists:
-                writer.writerow(['Delay_ms', 'Joint', 'UKF_RMSE_rad', 'Baseline_RMSE_rad', 'Improvement_%'])
+                writer.writerow([
+                    'Profile', 'Scenario', 'Delay_ms', 'Seed',
+                    'Joint', 'UKF_RMSE_rad', 'Baseline_RMSE_rad', 'Improvement_%'
+                ])
 
             for i in range(len(self._joint_names)):
                 imp = ((rmse_bl[i] - rmse_ukf[i]) / rmse_bl[i]) * 100 if rmse_bl[i] > 0 else 0.0
                 writer.writerow([
+                    self.profile,
+                    self.scenario,
                     self.delay_ms,
+                    self.seed,
                     self._joint_names[i],
                     f'{rmse_ukf[i]:.6f}',
                     f'{rmse_bl[i]:.6f}',
                     f'{imp:.1f}'
                 ])
-            writer.writerow([self.delay_ms, 'MEAN_MAE', f'{mean_mae_ukf:.6f}', f'{mean_mae_bl:.6f}', ''])
+            writer.writerow([
+                self.profile, self.scenario, self.delay_ms, self.seed,
+                'MEAN_MAE', f'{mean_mae_ukf:.6f}', f'{mean_mae_bl:.6f}', ''
+            ])
 
         self.get_logger().info(f'Saved: {filepath}')
         self.get_logger().info(f'UKF RMSE per joint: {np.round(rmse_ukf, 6)}')
@@ -211,19 +239,21 @@ class DataLogger(Node):
     
             # Check if file exists
             nis_file_exists = os.path.isfile(nis_filepath)
-            
+
 
             with open(nis_filepath, 'a', newline='') as f:
                 writer = csv.writer(f)
                 if not nis_file_exists:
-                    writer.writerow(['Delay_ms', 'Channel', 'Mean_NIS', 'Frac_Within_95CI'])
+                    writer.writerow(['Profile', 'Scenario', 'Delay_ms', 'Seed', 'Channel', 'Mean_NIS', 'Frac_Within_95CI'])
                 for i in range(n_j):
                     writer.writerow([
-                        self.delay_ms, self._joint_names[i],
+                        self.profile, self.scenario, self.delay_ms, self.seed,
+                        self._joint_names[i],
                         f'{mean_nis_joint[i]:.4f}', f'{frac_consistent_joint[i]:.3f}'
                     ])
                 writer.writerow([
-                    self.delay_ms, f'TOTAL_{n_j}DOF',
+                    self.profile, self.scenario, self.delay_ms, self.seed,
+                    f'TOTAL_{n_j}DOF',
                     f'{mean_nis_total:.4f}', f'{frac_consistent_total:.3f}'
                 ])
 
@@ -239,7 +269,9 @@ class DataLogger(Node):
         os.makedirs(timeseries_dir, exist_ok=True)
 
         # Join the subfolder with dynamic filename
-        ts_filepath = os.path.join(timeseries_dir, f'{self.delay_ms}ms.csv')
+        # ts_filepath = os.path.join(timeseries_dir, f'{self.delay_ms}ms.csv')
+        ts_filepath = os.path.join(timeseries_dir, f'{self.scenario}_s{self.seed}.csv')
+
         
         # Create headers dynamically based on JOINT_NAMES
         headers = ['time_sec']
